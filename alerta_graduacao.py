@@ -109,6 +109,7 @@ VER_QUEDA_1H, VER_QUEDA_5M = -30, -15      # preço da pool principal caindo mai
 VER_DLMM_VOL1H = 2_000                     # pool DLMM precisa ter negócio na última hora (senão não há taxa)
 VER_DLMM_SALDO = 1_000                     # e saldo mínimo (simulação: pools de US$30–100 renderam ~0 de taxa; US$50 viraria metade da pool)
 def bloco_veredito(meme_mint, var5m, var1h):
+    """Devolve (linhas do veredito, link da pool DLMM na Meteora: a aprovada no filtro, senão a de maior volume 1h)."""
     dl = dlmm_do_meme(meme_mint)
     linhas = [f"moeda (colar na busca, NÃO buscar pelo nome): {meme_mint}"]
     for x in dl[:3]:
@@ -122,7 +123,8 @@ def bloco_veredito(meme_mint, var5m, var1h):
     elif not boas: nao.append(f"nenhuma pool DLMM com saldo ≥ {usd(VER_DLMM_SALDO)} e volume ≥ {usd(VER_DLMM_VOL1H)} na última hora")
     if nao: linhas.append("❌ NÃO ENTRA: " + "; ".join(nao))
     else: linhas.append(f"✅ PASSA NO FILTRO → pool {boas[0]['nome']} https://app.meteora.ag/dlmm/{boas[0]['addr']}\nReceita: US$50, faixa −50%/+50% Spot, sair em 1h. Conferir o endereço da moeda e print antes de aprovar.")
-    return linhas
+    escolhida = (boas or dl or [None])[0]
+    return linhas, (f"https://app.meteora.ag/dlmm/{escolhida['addr']}" if escolhida else None)
 
 def usd(v):
     v = v or 0
@@ -142,18 +144,42 @@ def mensagem(titulo, pl, q, p):
         linhas.append(f"volume 1h {usd(v.get('h1'))} · 24h {usd(v.get('h24'))} · liquidez {usd((p.get('liquidity') or {}).get('usd'))} · valor de mercado {usd(p.get('fdv'))} · {idade:.1f}h de PumpSwap")
         linhas.append(f"gráfico: https://dexscreener.com/solana/{p['pairAddress']}")
     pc = (p or {}).get("priceChange") or {}
-    linhas += bloco_veredito(pl["base"], pc.get("m5"), pc.get("h1"))
-    return "\n".join(linhas)
+    vered, pool_link = bloco_veredito(pl["base"], pc.get("m5"), pc.get("h1"))
+    return alerta_token("\n".join(linhas + vered), meme, pl["base"], pool_link)
+
+def alerta_token(texto, ticker, mint, pool_link):
+    """Alerta de token: vai p/ o Telegram e também p/ o webhook do Grokbot (ver webhook_grokbot)."""
+    return {"texto": texto, "ticker": ticker, "mint": mint, "pool_meteora": pool_link}
+
+def texto_final(txt):
+    # 25/11 (pedido do Yuri): só o ✅ PASSA toca; o resto chega em silêncio. Cabeçalho no topo p/ aparecer na prévia do iPhone.
+    passa = "✅ PASSA NO FILTRO" in txt
+    return (("🚨 ✅ PASSA NO FILTRO — vale olhar agora\n" + txt) if passa else txt), passa
 
 def telegram(txt):
     tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not (tok and chat): print("[sem TELEGRAM_*: não enviado]"); return
-    # 25/11 (pedido do Yuri): só o ✅ PASSA toca; o resto chega em silêncio. Cabeçalho no topo p/ aparecer na prévia do iPhone.
-    passa = "✅ PASSA NO FILTRO" in txt
-    if passa: txt = "🚨 ✅ PASSA NO FILTRO — vale olhar agora\n" + txt
+    txt, passa = texto_final(txt)
     http(f"https://api.telegram.org/bot{tok}/sendMessage",
          json.dumps({"chat_id": chat, "text": txt, "disable_web_page_preview": True,
                      "disable_notification": not passa}).encode())
+
+# 30/11 (pedido do Yuri): todo alerta de token vai também p/ o webhook do Grokbot (automação no Cursor).
+# Chave SÓ por variável de ambiente (secret GROKBOT_WEBHOOK_KEY no GitHub), nunca no código: o repo é público.
+# Uma tentativa, 10 s; se falhar só registra no log e segue (o Telegram já saiu antes, não espera por isso).
+GROKBOT_WEBHOOK = "https://api2.cursor.sh/automations/webhook/b44021dd-a38d-5a44-8a81-7a4245a2da01"
+def webhook_grokbot(a):
+    chave = os.environ.get("GROKBOT_WEBHOOK_KEY")
+    if not chave: print(f"[webhook grokbot] {a['ticker']}: sem GROKBOT_WEBHOOK_KEY, não enviado", file=sys.stderr); return
+    corpo = {"ticker": a["ticker"], "mint": a["mint"], "pool_meteora": a["pool_meteora"], "texto": texto_final(a["texto"])[0]}
+    try:
+        req = urllib.request.Request(GROKBOT_WEBHOOK, json.dumps(corpo, ensure_ascii=False).encode("utf-8"),
+                                     {"Content-Type": "application/json", "Authorization": f"Bearer {chave}",
+                                      "User-Agent": "alerta-graduacao"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10, context=CTX) as r:
+            print(f"[webhook grokbot] {a['ticker']}: HTTP {r.status}", file=sys.stderr)
+    except urllib.error.HTTPError as e: print(f"[webhook grokbot] {a['ticker']}: falhou HTTP {e.code}", file=sys.stderr)
+    except Exception as e: print(f"[webhook grokbot] {a['ticker']}: falhou ({type(e).__name__}: {e})", file=sys.stderr)
 
 # ---------------- estado
 est = json.load(open(EST, encoding="utf-8")) if os.path.exists(EST) else {"quotes": {}, "pools": {}}
@@ -255,11 +281,12 @@ def fonte_gecko(nome, url, paginas, chave_est, rotulo, so_quote=None, piso_merca
                     reg["sem_dlmm"] = 1; continue                  # sem pool DLMM c/ dinheiro: não avisa (pode avisar se surgir)
                 reg["avisos"].append(chave)
                 pc = a.get("price_change_percentage") or {}
-                msgs.append("\n".join([
+                vered, pool_link = bloco_veredito(meme_mint, *(float(pc.get(k) or 0) for k in ("m5", "h1")))
+                msgs.append(alerta_token("\n".join([
                     f"{tit}: {b.get('symbol', '?')} / {qq.get('symbol', '?')}  [{rotulo}]",
                     f"volume 1h {usd(v1)} · 24h {usd(v24)} · liquidez {usd(liq)} · valor de mercado {usd(fdv)} · {idade_h:.1f}h de vida",
                     f"gráfico: https://dexscreener.com/solana/{a['address']}",
-                    ] + bloco_veredito(meme_mint, *(float(pc.get(k) or 0) for k in ("m5", "h1")))))
+                    ] + vered), b.get("symbol", "?"), meme_mint, pool_link))
                 reg["avisos"] = sorted(set(reg["avisos"]) | {c for c, l, _ in NIVEIS if (v1 if c == "vol1h" else v24) >= l})
                 break                                              # 1 mensagem por meme por rodada (não duplica 1h + 24h)
     for k in [k for k, x in reg_all.items() if agora - x.get("t0", agora) > 7 * 86400]: del reg_all[k]   # registro curto (7 dias)
@@ -300,7 +327,12 @@ json.dump(est, open(EST, "w", encoding="utf-8"))
 print(f"moedas {len(est['quotes'])} (lidas {lidas}) · pools conhecidas {len(est['pools'])} · novas nesta leitura {novos} · em acompanhamento {sum(1 for pl in est['pools'].values() if pl['acompanha'])} · mensagens {len(msgs)}", file=sys.stderr)
 if primeira_vez: msgs.insert(0, f"✅ Alerta de memes ligado: vigiando {len(est['quotes'])} moedas de lançamento ({len(est['pools'])} memes já graduados registrados). Aviso quando um meme novo passar de US$250 mil em 1h ou US$1 milhão em 24h.")
 for m in msgs:
-    print("-----\n" + m)
-    if args.enviar: telegram(m); time.sleep(1)
+    a = m if isinstance(m, dict) else None          # dict = alerta de token; texto puro = avisos gerais (resumo, ligado, ➕)
+    txt = a["texto"] if a else m
+    print("-----\n" + txt)
+    if args.enviar:
+        telegram(txt)
+        if a: webhook_grokbot(a)                    # depois do Telegram; falha só vai pro log
+        time.sleep(1)
 if lidas and falhas > lidas / 2:
     sys.exit(f"ERRO: {falhas} de {lidas} leituras falharam (RPC fora/limitado)")
