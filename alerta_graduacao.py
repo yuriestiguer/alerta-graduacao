@@ -29,6 +29,7 @@ AVISA_ATE_H = 24                  # só manda aviso nas primeiras 24h do meme
 REGISTRA_ATE_H = 72               # mas registra o volume até 72h (p/ decidir se vale estender)
 NIVEIS = [("vol1h", 250_000, "🔥 US$250 mil em 1h"), ("vol24", 1_000_000, "🚀 US$1 milhão em 24h")]
 MIN_LIQ, MIN_MERCADO = 20_000, 50_000   # trava 19/11: abaixo disso o meme já morreu (ex.: NEKOMARIO) → não avisa
+MAX_MERCADO_NOVO = 1_000_000_000         # trava 01/12 (caso ABR): meme <24h valendo ≥ US$1 bi = preço falso → registra, não avisa
 PROMOVE_MEME = 1_000_000          # meme c/ ≥ US$1M/24h vira moeda vigiada na hora (sem esperar a varredura)
 MIN_POOLS = 5                     # varredura diária: moeda usada como par em ≥ 5 pools entra na lista
 ATIVA_DIAS = 7                    # moeda (não-ação) só é lida a cada 10 min se ganhou meme novo nos últimos 7 dias
@@ -99,7 +100,9 @@ def tipo_por_nome(sym, nome):
 
 def dlmm_do_meme(meme_mint):
     d = http(f"https://api.dexscreener.com/token-pairs/v1/solana/{meme_mint}") or []
-    r = [p for p in d if p.get("dexId") == "meteora" and "DLMM" in (p.get("labels") or [])]
+    r = [p for p in d if p.get("dexId") == "meteora" and "DLMM" in (p.get("labels") or [])
+         # 01/12: nunca sugerir pool de moeda grande × moeda grande (ex.: SOL/USDC): mexe com o mercado todo, não com o meme
+         and not ((p.get("baseToken") or {}).get("address") in EXCLUI and (p.get("quoteToken") or {}).get("address") in EXCLUI)]
     out = [{"nome": f'{p["baseToken"]["symbol"]}/{p["quoteToken"]["symbol"]}', "addr": p["pairAddress"],
             "liq": (p.get("liquidity") or {}).get("usd") or 0, "v1h": (p.get("volume") or {}).get("h1") or 0} for p in r]
     return sorted(out, key=lambda x: -x["v1h"])
@@ -221,6 +224,9 @@ for mint, q in list(est["quotes"].items()):
     if ps is None: print("falha RPC", q["sym"], file=sys.stderr); falhas += 1; continue
     for pool, base in ps.items():
         if pool in est["pools"]: continue
+        if base in EXCLUI:   # 01/12 (caso ABR): pool invertida (SOL/USDC... no lugar do meme) não é lançamento de meme → só registra
+            est["pools"][pool] = {"base": base, "quote": mint, "visto": agora, "avisos": [], "acompanha": False, "invertida": 1}
+            print(f"pool invertida ignorada: {EXCLUI[base]}/{q['sym']} {pool}", file=sys.stderr); continue
         est["pools"][pool] = {"base": base, "quote": mint, "visto": agora, "avisos": [], "acompanha": q["base_ok"], "novo": q["base_ok"]}
         if q["base_ok"]: novos += 1; q["ultima_nova"] = agora
     q["base_ok"] = True       # 1ª leitura de cada moeda = só registra o que já existe, sem avisar
@@ -231,6 +237,8 @@ info = dex_pairs(seg) if seg else {}
 for a in seg:
     pl, p = est["pools"][a], info.get(a)
     q = est["quotes"][pl["quote"]]
+    if pl["base"] in EXCLUI:   # pools invertidas registradas antes da trava de 01/12 (ex.: as ~18 do ABR)
+        pl["acompanha"] = False; pl["invertida"] = 1; continue
     if p and p.get("pairCreatedAt"): pl["t0"] = p["pairCreatedAt"] / 1000
     idade_h = (agora - pl.get("t0", pl["visto"])) / H
     if idade_h >= REGISTRA_ATE_H: pl["acompanha"] = False; continue
@@ -241,10 +249,13 @@ for a in seg:
     pl["max1h"] = max(pl.get("max1h", 0), v.get("h1") or 0)
     pl["sym"] = p["baseToken"]["symbol"]
     vivo = ((p.get("liquidity") or {}).get("usd") or 0) >= MIN_LIQ and (p.get("fdv") or 0) >= MIN_MERCADO
+    falso = idade_h < AVISA_ATE_H and (p.get("fdv") or 0) >= MAX_MERCADO_NOVO
     for chave, lim, tit in NIVEIS:
         val = v.get("h1") if chave == "vol1h" else v.get("h24")
         if (val or 0) >= lim and chave not in pl["avisos"] and chave + "_tarde" not in pl["avisos"]:
             if not vivo: pl["barrado"] = 1; continue            # bateu a meta mas já morreu: não avisa (pode avisar se reviver)
+            if falso:                                            # 01/12: preço de vitrine → não avisa, mas fica registrado p/ o estudo
+                pl["preco_falso"] = p.get("fdv"); print(f"preço falso barrado: {pl.get('sym')} mercado {usd(p.get('fdv'))} {a}", file=sys.stderr); continue
             if idade_h < AVISA_ATE_H: msgs.append(mensagem(tit, pl, q, p)); pl["avisos"].append(chave)
             else: pl["avisos"].append(chave + "_tarde")        # só registra (entra no resumo semanal)
     if vivo and (v.get("h24") or 0) >= PROMOVE_MEME and pl["base"] not in est["quotes"] and pl["base"] not in EXCLUI:
@@ -273,6 +284,9 @@ def fonte_gecko(nome, url, paginas, chave_est, rotulo, so_quote=None, piso_merca
             reg = reg_all.setdefault(a["address"], {"avisos": [], "sym": b.get("symbol", "?"), "t0": criada})
             reg["max1h"] = max(reg.get("max1h", 0), v1); reg["max24"] = max(reg.get("max24", 0), v24)
             if liq < MIN_LIQ or fdv < max(MIN_MERCADO, piso_mercado): continue
+            if fdv >= MAX_MERCADO_NOVO:                            # 01/12: preço de vitrine (<24h valendo ≥ US$1 bi) → só registra
+                if not reg.get("preco_falso"): print(f"{nome}: preço falso barrado {reg['sym']} {usd(fdv)}", file=sys.stderr)
+                reg["preco_falso"] = fdv; continue
             for chave, lim, tit in NIVEIS:
                 val = v1 if chave == "vol1h" else v24
                 if val < lim or chave in reg["avisos"]: continue
